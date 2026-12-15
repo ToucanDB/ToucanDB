@@ -84,6 +84,105 @@ async def test_encrypted_snapshot_reopens_and_preserves_id_types(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "quantization",
+    [QuantizationType.NONE, QuantizationType.FP16, QuantizationType.INT8],
+)
+async def test_compact_payload_round_trips_every_storage_dtype(
+    tmp_path: Path,
+    quantization: QuantizationType,
+) -> None:
+    db = await ToucanDB.create(tmp_path / quantization.value)
+    await db.create_collection(
+        create_schema(
+            "items",
+            3,
+            index_type="flat",
+            quantization=quantization,
+        )
+    )
+    expected = np.asarray([1.0, -0.5, 0.25], dtype=np.float32)
+    inserted = await db.insert_vectors(
+        "items",
+        [{"id": "compact", "vector": expected, "metadata": {"kind": "test"}}],
+    )
+    assert inserted.success
+
+    storage = db.get_collection("items").storage
+    row = storage._connection.execute(
+        "SELECT payload FROM vectors WHERE vector_id IS NOT NULL"
+    ).fetchone()
+    raw = storage.compression.decompress_data(
+        storage.encryption.decrypt(row[0]),
+        storage.schema.compression,
+    )
+    record = msgpack.unpackb(raw, raw=False)
+    assert record[0] == 3
+    assert len(record) == 4
+    assert record[3] == {"kind": "test"}
+
+    storage.set_cache_limit(0)
+    storage._vector_cache.clear()
+    loaded = storage.load_vector("compact")
+    assert loaded is not None
+    assert loaded.id == "compact"
+    assert loaded.metadata == {"kind": "test"}
+    assert np.allclose(loaded.data, expected, atol=0.01)
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_version_2_payload_remains_readable(tmp_path: Path) -> None:
+    db = await ToucanDB.create(tmp_path / "legacy-payload")
+    await db.create_collection(create_schema("items", 3, index_type="flat"))
+    expected = np.asarray([0.5, 0.25, -0.75], dtype=np.float32)
+    inserted = await db.insert_vectors(
+        "items",
+        [
+            {
+                "id": "legacy",
+                "vector": expected,
+                "metadata": {"format": 2},
+            }
+        ],
+    )
+    assert inserted.success
+
+    storage = db.get_collection("items").storage
+    persisted = storage.load_vector("legacy")
+    assert persisted is not None
+    timestamp = persisted.timestamp
+    legacy_record = {
+        "format": 2,
+        "id": "legacy",
+        "data": expected.tobytes(),
+        "shape": expected.shape,
+        "dtype": str(expected.dtype),
+        "quantization_scale": None,
+        "metadata": {"format": 2},
+        "timestamp": timestamp.isoformat(),
+    }
+    raw = msgpack.packb(legacy_record, use_bin_type=True)
+    payload = storage.encryption.encrypt(
+        storage.compression.compress_data(raw, storage.schema.compression)
+    )
+    with storage._connection:
+        storage._connection.execute(
+            "UPDATE vectors SET payload = ?, raw_size = ?",
+            (payload, len(raw)),
+        )
+    storage.set_cache_limit(0)
+    storage._vector_cache.clear()
+
+    loaded = storage.load_vector("legacy")
+    assert loaded is not None
+    assert loaded.metadata == {"format": 2}
+    assert loaded.timestamp == timestamp
+    assert np.array_equal(loaded.data, expected)
+    await db.close()
+
+
+@pytest.mark.asyncio
 async def test_wrong_encryption_key_fails_closed(tmp_path: Path) -> None:
     database_path = tmp_path / "encrypted"
     db = await ToucanDB.create(database_path, encryption_key="right-key")

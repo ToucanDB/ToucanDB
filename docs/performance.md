@@ -84,6 +84,12 @@ store. Each logical record is atomic. Encryption and compression add CPU work;
 measure them in the intended configuration rather than benchmarking plaintext
 and extrapolating.
 
+ToucanDB 2.0.1 writes compact version 3 record payloads. IDs and timestamps stay
+in their SQLite columns, while vector shape and dtype come from the collection
+schema instead of being duplicated inside every payload. Version 2 payloads
+remain readable and are replaced with the compact format when a record is
+updated; opening an existing database does not trigger a bulk rewrite.
+
 Index snapshots improve clean reopen time. They are accelerators, not backups.
 A missing, stale, invalid, or architecture-incompatible snapshot rebuilds from
 SQLite.
