@@ -597,7 +597,7 @@ class EncryptionEngine:
 class VectorStorage:
     """Atomic SQLite storage with a byte-bounded LRU read cache."""
 
-    FORMAT_VERSION = 2
+    FORMAT_VERSION = 3
     KEY_CHECK = b"ToucanDB encryption check v1"
 
     def __init__(
@@ -765,16 +765,17 @@ class VectorStorage:
             self.schema.quantization,
         )
         stored_data = quantized.tobytes()
-        record = {
-            "format": self.FORMAT_VERSION,
-            "id": vector.id,
-            "data": stored_data,
-            "shape": quantized.shape,
-            "dtype": str(quantized.dtype),
-            "quantization_scale": quantization_scale,
-            "metadata": vector.metadata,
-            "timestamp": vector.timestamp.isoformat(),
-        }
+        # The SQLite row already stores the ID and timestamp, while the schema
+        # fixes the vector shape and dtype. Keeping those values in every
+        # payload made each record larger without adding recovery information.
+        # A compact positional record preserves backward decoding of v2 dicts
+        # while reducing both MessagePack and LZ4 framing work for new writes.
+        record = [
+            self.FORMAT_VERSION,
+            stored_data,
+            quantization_scale,
+            vector.metadata,
+        ]
         try:
             raw = cast(bytes, msgpack.packb(record, use_bin_type=True))
         except (TypeError, ValueError) as exc:
@@ -788,7 +789,12 @@ class VectorStorage:
         weight = self._cache_weight(data.nbytes, len(raw), len(stored_data))
         return self._encode_id(vector.id), encrypted, len(raw), weight
 
-    def _deserialize_vector(self, payload: bytes) -> tuple[Vector, int]:
+    def _deserialize_vector(
+        self,
+        vector_id: VectorId,
+        payload: bytes,
+        updated_at: str,
+    ) -> tuple[Vector, int]:
         """Decode one stored payload into a vector and its cache weight."""
         decrypted = self.encryption.decrypt(payload)
         raw = self.compression.decompress_data(
@@ -796,22 +802,45 @@ class VectorStorage:
             self.schema.compression,
         )
         record = msgpack.unpackb(raw, raw=False)
-        array = np.frombuffer(
-            record["data"],
-            dtype=np.dtype(record["dtype"]),
-        ).reshape(tuple(record["shape"]))
-        scale = record.get("quantization_scale")
+        if isinstance(record, dict):
+            # Version 2 stored fields that already exist in the SQLite row or
+            # collection schema. Continue to read those databases unchanged.
+            if record["id"] != vector_id:
+                raise ValueError("Stored vector ID does not match its SQLite row")
+            stored_data = cast(bytes, record["data"])
+            array = np.frombuffer(
+                stored_data,
+                dtype=np.dtype(record["dtype"]),
+            ).reshape(tuple(record["shape"]))
+            scale = record.get("quantization_scale")
+            metadata = cast(MetadataDict, record.get("metadata", {}))
+            timestamp = datetime.fromisoformat(record["timestamp"])
+        else:
+            if not isinstance(record, list) or len(record) != 4 or record[0] != 3:
+                raise ValueError("Stored vector payload has an invalid format")
+            stored_data = cast(bytes, record[1])
+            dtype = {
+                QuantizationType.NONE: np.dtype(np.float32),
+                QuantizationType.FP16: np.dtype(np.float16),
+                QuantizationType.INT8: np.dtype(np.int8),
+            }[self.schema.quantization]
+            array = np.frombuffer(stored_data, dtype=dtype)
+            if array.size != self.schema.dimensions:
+                raise ValueError("Stored vector payload has an invalid size")
+            scale = record[2]
+            metadata = cast(MetadataDict, record[3])
+            timestamp = datetime.fromisoformat(updated_at)
         if scale is not None and array.dtype == np.int8:
             vector_data = array.astype(np.float32) * float(scale)
         else:
             vector_data = array.astype(np.float32)
         vector = Vector(
-            id=record["id"],
+            id=vector_id,
             data=vector_data,
-            metadata=record.get("metadata", {}),
-            timestamp=datetime.fromisoformat(record["timestamp"]),
+            metadata=metadata,
+            timestamp=timestamp,
         )
-        weight = self._cache_weight(vector_data.nbytes, len(raw), len(record["data"]))
+        weight = self._cache_weight(vector_data.nbytes, len(raw), len(stored_data))
         return vector, weight
 
     @classmethod
@@ -946,12 +975,17 @@ class VectorStorage:
                     chunk = keys[start : start + _SQLITE_MAX_KEYS_PER_QUERY]
                     placeholders = ",".join("?" * len(chunk))
                     rows = self._connection.execute(
-                        "SELECT storage_key, payload FROM vectors "
+                        "SELECT storage_key, payload, "
+                        "updated_at FROM vectors "
                         f"WHERE storage_key IN ({placeholders})",
                         chunk,
                     ).fetchall()
-                    for storage_key, payload in rows:
-                        vector, weight = self._deserialize_vector(cast(bytes, payload))
+                    for storage_key, payload, updated_at in rows:
+                        vector, weight = self._deserialize_vector(
+                            missing[storage_key],
+                            cast(bytes, payload),
+                            cast(str, updated_at),
+                        )
                         if vector.id != missing[storage_key]:
                             raise ValueError(
                                 "Vector ID hash collision or corrupt record"
@@ -979,13 +1013,18 @@ class VectorStorage:
             with self._lock:
                 try:
                     rows = self._connection.execute(
-                        "SELECT storage_key, payload FROM vectors "
+                        "SELECT storage_key, vector_id, payload, "
+                        "updated_at FROM vectors "
                         "WHERE storage_key > ? ORDER BY storage_key LIMIT ?",
                         (last_key, batch_size),
                     ).fetchall()
                     vectors = []
-                    for _, payload in rows:
-                        vector, weight = self._deserialize_vector(cast(bytes, payload))
+                    for _, vector_id, payload, updated_at in rows:
+                        vector, weight = self._deserialize_vector(
+                            self._decode_id(cast(bytes, vector_id)),
+                            cast(bytes, payload),
+                            cast(str, updated_at),
+                        )
                         self._cache_put(vector, weight, evict=False)
                         vectors.append(vector)
                 except (EncryptionError, ValidationError):
