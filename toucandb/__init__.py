@@ -55,7 +55,7 @@ from .vector_engine import EncryptionEngine, VectorCollection
 
 logger = logging.getLogger(__name__)
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 __author__ = "Pierre-Henry Soria"
 __email__ = "pierre@ph7.me"
 __license__ = "MIT"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "toucandb"
-version = "2.0.0"
+version = "2.0.1"
 description = "ToucanDB - ML-first vector database for AI applications, LLM integration, and semantic search of unstructured data"
 readme = "README.md"
 license = "MIT"

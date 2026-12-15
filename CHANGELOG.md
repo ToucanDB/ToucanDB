@@ -3,6 +3,27 @@
 All notable changes to ToucanDB are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.1] - 2026-12-16
+
+### Performance
+
+- New and updated records use a compact version 3 payload that avoids storing
+  the vector ID, timestamp, shape, and dtype twice. A controlled 50,000-vector,
+  16-dimension flat-index benchmark reduced the measured database footprint by
+  21.7%, improved ingestion by 22–25%, and reduced median search latency by
+  18–28% across two runs on the same machine.
+
+### Compatibility
+
+- Version 2 payloads written by ToucanDB 2.0.0 remain readable without a bulk
+  migration. Existing records adopt the compact format when they are updated.
+- Compact payload round trips are covered for FP32, FP16, and INT8 storage.
+
+### Maintenance
+
+- The async fixture loop scope is explicit, preventing future pytest-asyncio
+  defaults from changing test isolation.
+
 ## [2.0.0] - 2026-09-19
 
 ### Added
@@ -92,5 +113,6 @@ collections migrate automatically and their original files are preserved.
 
 - Initial PyPI release.
 
+[2.0.1]: https://github.com/ToucanDB/ToucanDB/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/ToucanDB/ToucanDB/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/ToucanDB/ToucanDB/releases/tag/v1.0.0
